@@ -7,11 +7,14 @@ from persistence.core.errors import AuthorityRefusal
 
 
 async def accept_person_input(authority, actor, request):
-    """Only a new commit can lift a Stop or interrupt. Never cancel a successor after upload."""
+    """Only a new commit can lift a Stop or interrupt. Never cancel a successor after upload. The
+    commit released the stored hold unless an ``unknown`` turn fences the FIFO (``resumes_hold``):
+    the view follows it."""
     from gateway.session_queue_hold import lift
     ref = request.ref
     live = authority.sessions[ref.session_id]
-    lift(live)
+    if not live.held_requests or not any(row['status'] == 'unknown' for row in authority._pending_rows(ref)):
+        lift(live)  # an empty view still counts the lift: a stored hold read before this commit is stale
     if not request.interrupt_admission_id or authority.runner._draining:
         return
     from gateway.session_managed_worker import interrupt_managed

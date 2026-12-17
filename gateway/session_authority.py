@@ -22,6 +22,7 @@ from gateway.session_contract import (
     SessionRef, Submission, SubscriptionSnapshot)
 from gateway.run_inbound_reaped import evict_reaped_agent_off_loop
 from gateway.session_events import READ_THEN_LOCK_READS, SessionEvents
+from gateway import session_queue_hold
 from gateway.session_live_listing import masked_pending, shown_before_read
 from gateway.session_pending_controls import PendingControls
 from gateway.reply_delivery import reconcile_local_replies
@@ -141,9 +142,10 @@ class LiveSession:
     # Set while a plugin's turn waits for the session's background work (run_plugin_injection
     # ``admission_turn_scope``): a person's input queued behind it sets it and ends that wait.
     background_wait: threading.Event | None = None
-    # Request ids of the queued input a person's Stop held (``session_queue_hold``): the drain claims
-    # no head among them until that person resumes the queue or sends new input.
+    # This owner's view of the request ids a person's Stop held (``session_queue_hold``, stored with the
+    # admissions): no head among them is claimed until a Resume or new input; ``hold_version`` counts lifts and reads.
     held_requests: set = field(default_factory=set)
+    hold_version: int = 0
 
     def __post_init__(self):
         self.controls = PendingControls(self.event_stream)
@@ -571,7 +573,6 @@ class SessionAuthority:
         restore_retired(self, ref.session_id)  # input committed after its conversation retired
         live = self.sessions[ref.session_id]
         events = live.event_stream
-        from gateway.session_queue_hold import queue_held
         from gateway.session_queued_controls import pending_rows
         # The rows are read with no lock (``persistence.core.io_guard``), then published under it. A
         # ticket orders the publishes: one whose read started before another's never paints over it.
@@ -592,7 +593,7 @@ class SessionAuthority:
                 # this is the only place a viewer learns the CAS revision a later prepared mutation must present.
                 events.publish(ref.session_id, {
                     'stored_session_id': ref.session_id, 'pending': pending, 'authority_epoch': self.epoch,
-                    'queue_held': queue_held(live, pending),
+                    'queue_held': session_queue_hold.queue_held(live, pending),
                     'desktop_protocol': CANONICAL_GATEWAY_PROTOCOL,
                     'running': handle.execution_state == 'running',
                     'execution_generation': handle.execution_generation,
@@ -1080,7 +1081,7 @@ class SessionAuthority:
                     request_id=request.request_id, payload=payload,
                     intent='redirect' if request.interrupt_admission_id else request.intent,
                     gate=self.gate_refusal(queue_only=queue_only), replaces=replaces, supersedes=supersedes,
-                    api_target=api_target, hosted=hosted)
+                    api_target=api_target, hosted=hosted, resumes_hold=bool(resumes_hold))
                 return admission_row(row), created
             except Exception:
                 self._release_refused_capture(request, payload)
@@ -1521,9 +1522,8 @@ class SessionAuthority:
             pending = [admission_row(row) for row in await store.aio.admissions.list(session_id=ref.session_id)]
             if any(row['status'] == 'unknown' for row in pending):
                 raise AuthorityRefusal('unknown_execution')
-            from gateway.session_queue_hold import holds_head, next_queued
-            first = next_queued(pending)
-            if holds_head(live, pending, first):
+            first = session_queue_hold.next_queued(pending)
+            if await session_queue_hold.drain_holds_head(self, ref, live, first):
                 return 'held', first
             from gateway.config import Platform
             if live.source.platform == Platform.LOCAL:
@@ -1693,6 +1693,9 @@ class SessionAuthority:
                 try:
                     row, first = await self._claim_next(ref, live)
                 except AuthorityRefusal as exc:
+                    if exc.reason == 'queue_held':  # the store holds a row this view does not name: read it
+                        await session_queue_hold.restore(self, ref, live)
+                        continue
                     if exc.reason == 'unknown_execution':
                         # An automation turn nobody is waiting on settles interrupted (GW-10); only a
                         # person's lost turn keeps the FIFO paused for them to resolve.
@@ -1702,8 +1705,7 @@ class SessionAuthority:
                     if exc.reason == 'admission_conflict':
                         # Refuse only after the same head conflicts twice: never a successor a
                         # cancellation advanced to, or an older row behind a redirect.
-                        from gateway.session_queue_hold import next_queued
-                        first = next_queued(self._pending_rows(ref))
+                        first = session_queue_hold.next_queued(self._pending_rows(ref))
                         head = first['admission_id'] if first else None
                         if head is not None and head != conflicted:
                             conflicted = head
@@ -1755,8 +1757,7 @@ class SessionAuthority:
             if row == 'held':
                 # Decided in the step the drain exits in: a Resume that landed while a held claim was
                 # being returned found this drain still running (``_schedule`` only set ``rescan``).
-                from gateway.session_queue_hold import holds_head
-                if holds_head(live, None, first):
+                if session_queue_hold.holds_head(live, None, first):
                     return None
                 continue
             if row != 'classic_busy':

@@ -8,6 +8,7 @@ import asyncio
 
 import pytest
 
+from persistence.core.errors import AuthorityRefusal
 from tests.gateway.test_prompt_queued_controls import Turn, _call, _connection, _ledger, interactive
 from tests.gateway.test_session_authority_cancel_settlement import REF, _authority, _submit
 
@@ -240,7 +241,9 @@ async def test_a_duplicate_send_of_the_held_message_never_releases_the_hold(tmp_
 
 
 # Every wait of the drain between its head check and its exit, where a Resume can land after a
-# Stop held the claim in flight.
+# Stop held the claim in flight. The Stop lands in the preflight, so the store refuses the claim
+# itself (``queue_held``), except at ``claim_return``: there it lands after the claim committed, and
+# the claim's stamp returns it.
 _RESUME_AT = ('preflight', 'claim_write', 'claim_return', 'after_the_drain')
 
 
@@ -250,6 +253,8 @@ async def test_resume_runs_the_held_message_wherever_the_drain_is(tmp_path, monk
     """Resume's success means the queue runs: the hold lifted and a drain that will claim the head,
     whether the drain is mid-preflight, mid-claim, returning a held claim, or already gone."""
     import threading
+
+    from gateway.session_queue_hold import hold, store_hold
     db, authority = _authority(tmp_path, monkeypatch)
     interactive(authority.persistence)
     turn, conn = StoppableTurn(monkeypatch), _connection(authority)
@@ -258,7 +263,8 @@ async def test_resume_runs_the_held_message_wherever_the_drain_is(tmp_path, monk
     await _submit(authority, 'next')
     generation = authority._handle(REF).execution_generation
     paused, go = asyncio.Event(), asyncio.Event()
-    armed = {'preflight': True, 'claim_write': resume_at == 'claim_write', 'claim_return': resume_at == 'claim_return'}
+    armed = {'preflight': resume_at != 'claim_return', 'claim_write': resume_at == 'claim_write',
+             'committed': resume_at == 'claim_return', 'claim_return': resume_at == 'claim_return'}
 
     async def classic_turn_holds(route):  # the Stop lands here, after the drain's hold check
         if armed['preflight']:
@@ -269,13 +275,19 @@ async def test_resume_runs_the_held_message_wherever_the_drain_is(tmp_path, monk
     monkeypatch.setattr(authority, '_classic_turn_holds', classic_turn_holds)
     admissions, loop = authority.persistence.admissions, asyncio.get_running_loop()
     claim, in_write, write_go = admissions.claim, asyncio.Event(), threading.Event()
+    committed, commit_go = asyncio.Event(), threading.Event()
 
     def claim_waits(**kwargs):
         if armed['claim_write']:
             armed['claim_write'] = False
             loop.call_soon_threadsafe(in_write.set)
             write_go.wait(30)
-        return claim(**kwargs)
+        row = claim(**kwargs)
+        if row and armed['committed']:  # committed; its loop-side stamp has not run
+            armed['committed'] = False
+            loop.call_soon_threadsafe(committed.set)
+            commit_go.wait(30)
+        return row
     monkeypatch.setattr(admissions, 'claim', claim_waits)
     returning, return_go, return_claim = asyncio.Event(), asyncio.Event(), authority._return_claim
 
@@ -288,9 +300,15 @@ async def test_resume_runs_the_held_message_wherever_the_drain_is(tmp_path, monk
     monkeypatch.setattr(authority, '_return_claim', return_waits)
 
     turn.release.set()
-    await asyncio.wait_for(paused.wait(), 30)
-    stopped = await _call(conn, 'session.interrupt', execution_generation=generation, hold_queue=True)
-    assert 'error' not in stopped, stopped
+    if resume_at == 'claim_return':
+        await asyncio.wait_for(committed.wait(), 30)
+        assert hold(authority, REF, generation)  # the Stop's own steps, read while that claim is committed
+        await store_hold(authority, REF)
+        commit_go.set()
+    else:
+        await asyncio.wait_for(paused.wait(), 30)
+        stopped = await _call(conn, 'session.interrupt', execution_generation=generation, hold_queue=True)
+        assert 'error' not in stopped, stopped
     if resume_at == 'preflight':
         resumed = await _call(conn, 'prompt.resume_queue')
         go.set()
@@ -333,3 +351,170 @@ async def test_attachment_interrupt_runs_before_existing_queue_without_replacing
             await asyncio.wait_for(authority.sessions['s'].task, 30)
         assert turn.ran == ['A', '@file:layout.txt', 'B', 'C']
         assert [db.admissions.get(admission_id=r.admission_id).request_id for r in waiting] == ['B', 'C']
+
+
+def _next_owner(tmp_path, name):
+    """The owner a restart brings up on the same store: a new epoch, the old one's started work
+    recovered, and a view of the hold that has read nothing yet."""
+    from types import SimpleNamespace
+
+    from gateway.session_authority import LiveSession, SessionAuthority
+    from tests.gateway.fixtures.storage_handles import storage_handle
+    persistence = storage_handle(tmp_path)
+    epoch = persistence.runtime.begin_epoch(instance_id=name)
+    persistence.admissions.recover(epoch=epoch)
+    runner = SimpleNamespace(_draining=False, config=SimpleNamespace(multiplex_profiles=False),
+                             _adapter_for_source=lambda source: None)
+    authority = SessionAuthority(runner, profile_id='owned', instance_id=name, epoch=epoch, persistence=persistence)
+    authority.sessions['s'] = LiveSession(SimpleNamespace(platform=None, user_id='human'), 'route')
+    return authority
+
+
+async def _restarted_drain(tmp_path, name):
+    """The next owner and its startup drain over the session's queued rows."""
+    authority, frames = _next_owner(tmp_path, name), []
+    authority.sessions['s'].event_stream.observers.add(frames.append)
+    authority._schedule(REF)
+    await _settled(authority)
+    return authority, frames
+
+
+@pytest.mark.asyncio
+async def test_a_stop_holds_the_queue_across_restarts_an_edit_and_a_cancel(tmp_path, monkeypatch):
+    """The hold is stored: no later owner runs a held row, an edit's replacement or the rows a cancel
+    left, until the person resumes the queue."""
+    db, authority = _authority(tmp_path, monkeypatch)
+    interactive(authority.persistence)
+    turn = StoppableTurn(monkeypatch)
+    await _submit(authority, 'running')
+    await asyncio.wait_for(turn.claimed.wait(), 30)
+    for name in ('edited', 'cancelled', 'kept'):
+        await _submit(authority, name)
+    stopped = await _call(_connection(authority), 'session.interrupt', hold_queue=True,
+                          execution_generation=authority._handle(REF).execution_generation)
+    assert 'error' not in stopped, stopped
+    await _settled(authority)
+    with db:
+        assert db.admissions.queue_hold(session_id='s') == {'edited', 'cancelled', 'kept'}
+        restarted, frames = await _restarted_drain(tmp_path, 'restart-1')
+        assert turn.ran == ['running'], 'a restart ran the messages a Stop held'
+        assert _held(frames) is True, 'the restarted owner does not show the queue held'
+        conn = _connection(restarted)
+        queued = {r.request_id: r.admission_id for r in db.admissions.list(session_id='s')}
+        edit = await _call(conn, 'prompt.replace_queued', admission_id=queued['edited'],
+                           submission_id='edited-2', text='edited, again')
+        cancel = await _call(conn, 'prompt.cancel', admission_id=queued['cancelled'])
+        assert 'error' not in edit and 'error' not in cancel, (edit, cancel)
+        await _settled(restarted)
+        assert turn.ran == ['running'], 'an edit or a cancel of a held message resumed the queue'
+        resumed_owner, _frames = await _restarted_drain(tmp_path, 'restart-2')
+        assert turn.ran == ['running'], 'a second restart ran the held queue'
+        with pytest.raises(AuthorityRefusal, match='^queue_held$'):  # a claim racing the drain
+            db.admissions.claim(epoch=resumed_owner.epoch, session_id='s')
+        resumed = await _call(_connection(resumed_owner), 'prompt.resume_queue')
+        assert 'error' not in resumed, resumed
+        await _settled(resumed_owner)
+        assert db.admissions.queue_hold(session_id='s') == frozenset()
+    assert turn.ran == ['running', 'kept', 'edited, again']
+
+
+@pytest.mark.asyncio
+async def test_resume_releases_a_stored_hold_the_restarted_owner_never_read(tmp_path, monkeypatch):
+    """A Resume before any drain of the new owner read the stored hold still runs the queue."""
+    db, _owner, turn, _frames, _conn = await _stop_with_queued_follow_up(tmp_path, monkeypatch, hold_queue=True)
+    with db:
+        restarted = _next_owner(tmp_path, 'restart-1')
+        assert not restarted.sessions['s'].held_requests
+        resumed = await _call(_connection(restarted), 'prompt.resume_queue')
+        assert 'error' not in resumed, resumed
+        await _settled(restarted)
+    assert turn.ran == ['running', 'follow-up']
+
+
+@pytest.mark.asyncio
+async def test_a_resume_while_the_drain_reads_the_stored_hold_is_not_undone(tmp_path, monkeypatch):
+    """The store refuses the restarted owner's claim and its drain reads the stored hold: a Resume that
+    commits during that read wins, and the read (taken before it) is never put back in the view."""
+    import threading
+    db, _owner, turn, _frames, _conn = await _stop_with_queued_follow_up(tmp_path, monkeypatch, hold_queue=True)
+    restarted = _next_owner(tmp_path, 'restart-1')
+    admissions, loop = restarted.persistence.admissions, asyncio.get_running_loop()
+    read, reading, read_go = admissions.queue_hold, asyncio.Event(), threading.Event()
+
+    def read_waits(**kwargs):
+        held = read(**kwargs)
+        if held and not reading.is_set():
+            loop.call_soon_threadsafe(reading.set)
+            read_go.wait(30)
+        return held
+    monkeypatch.setattr(admissions, 'queue_hold', read_waits)
+    with db:
+        restarted._schedule(REF)
+        await asyncio.wait_for(reading.wait(), 30)
+        resumed = await _call(_connection(restarted), 'prompt.resume_queue')
+        assert 'error' not in resumed, resumed
+        read_go.set()
+        await _settled(restarted)
+        assert not restarted.sessions['s'].held_requests
+    assert turn.ran == ['running', 'follow-up'], 'a stored hold read before the Resume paused the queue again'
+
+
+@pytest.mark.asyncio
+async def test_a_resume_whose_caller_is_cancelled_mid_write_still_runs_the_queue(tmp_path, monkeypatch):
+    """A Resume's caller cancelled while the store clears the hold (a socket closing) still releases this
+    owner's view and drains: a retry finds nothing stored, so it would run nothing either."""
+    import threading
+
+    from gateway.session_queue_hold import resume_queue
+    db, _owner, turn, _frames, _conn = await _stop_with_queued_follow_up(tmp_path, monkeypatch, hold_queue=True)
+    restarted = _next_owner(tmp_path, 'restart-1')
+    admissions, loop = restarted.persistence.admissions, asyncio.get_running_loop()
+    clear, writing, write_go = admissions.release_queue_hold, asyncio.Event(), threading.Event()
+
+    def clear_waits(**kwargs):
+        loop.call_soon_threadsafe(writing.set)
+        write_go.wait(30)
+        return clear(**kwargs)
+    monkeypatch.setattr(admissions, 'release_queue_hold', clear_waits)
+    with db:
+        caller = asyncio.create_task(resume_queue(_connection(restarted), REF, {}))
+        await asyncio.wait_for(writing.wait(), 30)
+        caller.cancel()
+        write_go.set()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        await asyncio.wait_for(asyncio.gather(*restarted._mutation_tasks), 30)
+        await _settled(restarted)
+        assert db.admissions.queue_hold(session_id='s') == frozenset()
+    assert turn.ran == ['running', 'follow-up'], 'a cancelled Resume cleared the stored hold but ran nothing'
+
+
+@pytest.mark.asyncio
+async def test_a_restarted_owner_runs_no_preflight_or_claim_for_a_stored_held_head(tmp_path, monkeypatch):
+    """The restarted owner's first drain reads the stored hold before the head's preflight (the local
+    session's reopen write among it): a held head costs that owner no preflight and no claim."""
+    from gateway import session_queue_batch
+    db, _owner, turn, _frames, _conn = await _stop_with_queued_follow_up(tmp_path, monkeypatch, hold_queue=True)
+    restarted = _next_owner(tmp_path, 'restart-1')
+    admissions, preflights, claims = restarted.persistence.admissions, [], []
+    ready, claim = session_queue_batch.ready_batch, admissions.claim
+
+    async def counted_ready(*args, **kwargs):
+        preflights.append(True)
+        return await ready(*args, **kwargs)
+
+    def counted_claim(**kwargs):
+        claims.append(True)
+        return claim(**kwargs)
+    monkeypatch.setattr(session_queue_batch, 'ready_batch', counted_ready)
+    monkeypatch.setattr(admissions, 'claim', counted_claim)
+    with db:
+        restarted._schedule(REF)
+        await _settled(restarted)
+        assert (preflights, claims) == ([], []), 'a held head was prepared and claimed before the store refused it'
+        assert restarted.sessions['s'].held_requests == {'follow-up'}
+        resumed = await _call(_connection(restarted), 'prompt.resume_queue')
+        assert 'error' not in resumed, resumed
+        await _settled(restarted)
+    assert turn.ran == ['running', 'follow-up']
+    assert claims, 'the resumed queue never reached the claim'
