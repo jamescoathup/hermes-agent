@@ -176,18 +176,27 @@ async def _run_unverified_check_loop(authority, hold):
                     authority.detached_resume_slots[row['target_session_id']] = (row, verdict.reservation)
                     start_reserved_resume_slots(authority)
                 return
-            if verdict.status in ('dead', 'missing'):
+            if verdict.status == 'dead':
+                # The hold is gone and the turn is an ordinary lost one: the paused drain settles an
+                # automation turn and runs what was queued behind it, or shows a person's turn as lost.
+                authority.wake_after_worker(hold['target_session_id'])
+                return
+            if verdict.status == 'missing':
                 return
             if verdict.check_window_expired:
-                logger.warning(
-                    'Detached-worker hold %s verification window expired; automatic checks stopped, hold retained.',
-                    execution_id,
-                )
+                _warn_hold_outlived_checks(hold)
                 return
     finally:
         tasks = getattr(authority, '_detached_hold_checks', None)
         if isinstance(tasks, dict):
             tasks.pop(execution_id, None)
+
+
+def _warn_hold_outlived_checks(hold):
+    logger.warning('Session %s is held: its detached worker (pid %s) could not be verified alive or gone, so the '
+                   'turn and every message queued behind it wait and /discard is refused while it may still run. '
+                   'If pid %s is not a running Hermes worker, end it, then restart the gateway to release them.',
+                   hold['target_session_id'], hold['pid'], hold['pid'])
 
 
 def read_hold_slots(authority):
@@ -211,6 +220,7 @@ def schedule_unverified_checks(authority):
             continue
         if now >= float(hold['check_deadline_at']):
             holds.pop(execution_id, None)
+            _warn_hold_outlived_checks(hold)
             continue
         task = asyncio.create_task(_run_unverified_check_loop(authority, hold))
         tasks[execution_id] = task
