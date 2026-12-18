@@ -860,7 +860,7 @@ async def execute_managed(authority, ref, row, policy):
 
 def _closer(worker):
     """How the turn lets go of its worker: a handed-off one keeps running for the next owner."""
-    return worker.release if getattr(worker, 'handed_off', False) else worker.close
+    return worker.release if worker.handed_off else worker.close
 
 
 async def resume_managed(authority, ref, row, record):
@@ -870,9 +870,7 @@ async def resume_managed(authority, ref, row, record):
     from gateway.session_detached_workers import kill_recorded, reattach, resume_scope
     scope, worker = resume_scope(authority, record), None
     sid = ref.session_id
-    reattaching = getattr(authority, '_managed_reattaching', None)
-    if reattaching is None:
-        reattaching = authority._managed_reattaching = {}
+    reattaching = authority._managed_reattaching
     reattaching[sid] = False
     try:
         try:
