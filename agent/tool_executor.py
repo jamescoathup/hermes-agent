@@ -45,6 +45,7 @@ from agent.inline_tool_executors import (
 )
 from agent.message_metadata import stamp_data_use
 from agent.session_persistence import sync_rewritten_tool_rows
+from agent.tool_dispatch_evidence import refuse_unrecorded_dispatch
 from agent.tool_dispatch_helpers import (
     _NEVER_PARALLEL_TOOLS, _blocked_tool_result, _is_destructive_command, _append_subdir_hint_to_multimodal,
     _plan_tool_batch_segments, _pruned_arguments_block, make_tool_result_message,
@@ -708,13 +709,17 @@ def _dispatch_authorized_once(
             block_body=block_body, block_error_type=block_error_type, guardrail_decision=guardrail_decision,
         )
 
+    from agent.terminal_approval_batch import prepare_current_terminal
+    prepare_current_terminal(ref)
+    # Before the start is announced: a call refused here never ran, so it must not show as started.
+    if (unrecorded := refuse_unrecorded_dispatch(agent, ref)) is not None:
+        _advance_start_order()
+        state.blocked = True
+        return _blocked_tool_result(agent, ref, block_body=unrecorded, block_error_type=unrecorded["error"], guardrail_decision=None)
     if ref.name == "memory":
         agent._turns_since_memory = 0
     elif ref.name == "skill_manage":
         agent._iters_since_skill = 0
-
-    from agent.terminal_approval_batch import prepare_current_terminal
-    prepare_current_terminal(ref)
     _advance_start_order(lambda: _begin_tool_execution(agent, ref, display_index))
     if emit_tool_start and ref.name != "tool_call":
         emit_on_tool_start(agent, function_name=ref.name, function_args=ref.args, effective_task_id=ref.task_id, tool_call_id=ref.call_id, middleware_trace=ref.trace)

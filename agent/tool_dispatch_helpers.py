@@ -122,7 +122,7 @@ def _pruned_arguments_block(tool_name: str, args: Any) -> dict[str, Any] | None:
 
 
 def _blocked_tool_result(agent, ref: Any, *, block_body: dict[str, Any] | None, block_error_type: str, guardrail_decision) -> str:
-    """Synthesize the result for a call blocked by scope/plugin/pruned-args (``block_body``, the
+    """Synthesize the result for a call blocked by scope/plugin/pruned-args/dispatch record (``block_body``, the
     JSON the model sees) or by guardrail policy (``guardrail_decision``) and emit its terminal post_tool_call."""
     if block_body is not None:
         result = json.dumps(block_body, ensure_ascii=False)
