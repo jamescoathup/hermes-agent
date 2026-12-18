@@ -16,7 +16,9 @@ from typing import Any, Optional
 from uuid import uuid4
 
 from persistence.conversation.messages import CONTENT_JSON_PREFIX, CONTENT_REFUSED_DISPLAY_KIND
-from session_rules.tool_result_order import drop_stray_tool_results, prune_unanswered_tool_calls
+from session_rules.tool_result_order import (
+    drop_stray_tool_results, order_tool_results_by_call, prune_unanswered_tool_calls,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1644,7 +1646,8 @@ def _merge_consecutive_users(messages: list[dict]) -> tuple[list[dict], int]:
 
 
 _SEQUENCE_REPAIR_PASSES = (
-    _merge_consecutive_assistants, drop_stray_tool_results, prune_unanswered_tool_calls, _merge_consecutive_users,
+    _merge_consecutive_assistants, drop_stray_tool_results, prune_unanswered_tool_calls,
+    order_tool_results_by_call, _merge_consecutive_users,
 )
 
 def _normalize_sentinel_encoded_content(messages: list[dict]) -> None:

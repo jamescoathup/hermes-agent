@@ -46,6 +46,7 @@ from agent.inline_tool_executors import (
 )
 from agent.message_metadata import stamp_data_use
 from agent.session_persistence import sync_rewritten_tool_rows
+from agent.tool_batch_publication import ConcurrentBatchLanding
 from agent.tool_dispatch_helpers import (
     _NEVER_PARALLEL_TOOLS, _is_destructive_command, _append_subdir_hint_to_multimodal,
     _context_pruned_argument_paths, _plan_tool_batch_segments, make_tool_result_message,
@@ -204,18 +205,23 @@ def _resolve_concurrent_tool_timeout() -> float | None:
     )
 
 
-def _flush_session_db_after_tool_progress(agent, messages: list, *, stage: str) -> bool:
+def _flush_session_db_after_tool_progress(agent, messages: list, *, stage: str, ahead: tuple = ()) -> bool:
     """Flush tool-call progress to the session DB before projecting it to any UI: tool side
-    effects can kill/restart the process before turn-end persistence runs."""
+    effects can kill/restart the process before turn-end persistence runs. ``ahead`` rows (concurrent
+    results that finished before an earlier call) are written after ``messages`` without joining the
+    live transcript; their markers make the flush skip them once they join it."""
     from agent.conversation_loop import _maybe_inject_run_budget_wrapup
     from agent.turn_iteration_prep import _maybe_inject_iteration_budget_warning
 
     # Persist exactly the checkpoint text the next model call will see, before stamping
-    # this tool result as durable. Already-written rows must never be rewritten later.
+    # this tool result as durable. Already-written rows must never be rewritten later, so
+    # an ahead-only write (the live tail is durable) leaves the notices for the next row.
     _maybe_inject_run_budget_wrapup(agent, messages)
     _maybe_inject_iteration_budget_warning(agent, messages)
     try:
-        persisted = agent._flush_messages_to_session_db(messages) is not False
+        persisted = agent._flush_messages_to_session_db([*messages, *ahead] if ahead else messages) is not False
+        if ahead and isinstance(getattr(agent, "_last_flushed_db_idx", None), int):  # the cursor indexes the live list
+            agent._last_flushed_db_idx = min(agent._last_flushed_db_idx, len(messages))
         if not persisted:
             agent._incremental_persistence_failed = True
             # The flush recorded any classified cause; default to 'unknown' only if nothing more specific exists.
@@ -1102,9 +1108,11 @@ def _commit_tool_result(
     error_preview: Callable[[Any], Any] = lambda result: result,
     success_log_chars: Optional[int] = None,
     verbose_text: Callable[[Any], Any] = lambda result: result,
+    land: Optional[Callable[[dict], bool]] = None,
 ):
     """Observe (``observed`` results only) and log the outcome; mark the tool done; persist/
     spill, hint, wrap and append the result; flush the session DB; project ``tool.completed``.
+    ``land`` replaces the append + flush (it must leave the row durable before returning True).
 
     Blocked calls never ran, so they are neither guardrail-observed nor fed to the file-
     mutation verifier; ``success_log_chars`` (sequential path) also logs the completion line.
@@ -1186,8 +1194,12 @@ def _commit_tool_result(
         except Exception as callback_error:
             logging.debug("Tool result metadata callback error: %s", callback_error)
     stamp_data_use(tool_message, sorted(data_use))
-    messages.append(tool_message)
-    if not _flush_session_db_after_tool_progress(agent, messages, stage=f"tool result {function_name}"):
+    if land is None:
+        messages.append(tool_message)
+        landed = _flush_session_db_after_tool_progress(agent, messages, stage=f"tool result {function_name}")
+    else:
+        landed = land(tool_message)
+    if not landed:
         return None
 
     if not blocked:
@@ -1361,6 +1373,7 @@ class _ConcurrentBatch:
         self.gate = _StartOrderGate(_start_order_gate_timeout(timeout_s))
         self.authorization_gate = _ConcurrentToolAuthorizationGate()
         self.timed_out_indices: set[int] = set()
+        self.on_progress: Optional[Callable[[], None]] = None  # the calling thread, after every wait
 
     def _dispatch_worker(self, index: int, ref: _ToolCallRef, scope_block, start_gate: _WorkerStartOnce) -> Optional[_ToolOutcome]:
         """Run one call through the middleware and synthesize its slot outcome; ``None`` when
@@ -1465,20 +1478,25 @@ class _ConcurrentBatch:
         return [self.parsed_calls[future_to_index[f]].name for f in not_done if f in future_to_index]
 
     def await_completion(self, futures, future_to_index, deadline: float | None) -> bool:
-        """Wait with periodic heartbeats and interrupt checks; True when the batch was
+        """Wait with periodic heartbeats and interrupt checks, waking on every completion so
+        ``on_progress`` can make each finished result durable at once; True when the batch was
         abandoned (deadline or interrupt) and the executor must not join its workers."""
         agent = self.agent
         _conc_start = time.time()
+        not_done = set(futures)
         while True:
             wait_timeout = 5.0
             if deadline is not None:
                 remaining = deadline + self.authorization_gate.excluded_seconds() - time.monotonic()
                 if remaining <= 0:
-                    not_done = {f for f in futures if not f.done()}
+                    not_done = {f for f in not_done if not f.done()}
                 else:
                     wait_timeout = min(wait_timeout, remaining)
             if deadline is None or remaining > 0:
-                _done, not_done = concurrent.futures.wait(futures, timeout=wait_timeout)
+                _done, not_done = concurrent.futures.wait(
+                    not_done, timeout=wait_timeout, return_when=concurrent.futures.FIRST_COMPLETED)
+            if self.on_progress is not None:
+                self.on_progress()
             if not not_done:
                 return False
 
@@ -1532,7 +1550,7 @@ class _ConcurrentBatch:
         # Daemon workers: the stdlib pool's atexit join would let one wedged tool block exit.
         from agent.daemon_pool import DaemonThreadPoolExecutor
         executor = DaemonThreadPoolExecutor(max_workers=max_workers)
-        abandon_executor = False
+        abandon_executor = True  # until the wait returns: a commit that raises leaves workers running
         try:
             futures, future_to_index = self.submit_all(executor, runnable)
             abandon_executor = self.await_completion(futures, future_to_index, deadline)
@@ -1566,45 +1584,9 @@ def _unfinished_tool_result(agent, ref: _ToolCallRef, *, timed_out: bool, timeou
     return function_result, tool_duration, effect_disposition
 
 
-def _append_batch_results(agent, messages: list, effective_task_id: str, batch: _ConcurrentBatch, budget: BudgetConfig) -> bool:
-    """Append every slot's result in original call order; returns False at the first
-    failed flush (the caller must stop the batch)."""
-    for i, pc in enumerate(batch.parsed_calls):
-        r = batch.results[i]
-        # A worker may finish between the deadline snapshot and this loop;
-        # prefer its real result over a fabricated timeout.
-        if r is None:
-            ref, is_error, blocked = pc.ref(effective_task_id), True, False
-            function_result, tool_duration, effect_disposition = _unfinished_tool_result(
-                agent, ref, timed_out=i in batch.timed_out_indices, timeout_s=batch.timeout_s,
-            )
-        else:
-            ref, function_result, tool_duration, is_error, blocked = r.ref, r.result, r.duration, r.is_error, r.blocked
-            effect_disposition = "none" if blocked else None
-            if pc.parse_error is not None:
-                ref.emit_invalid_arguments(agent, r.result)
-        committed = _commit_tool_result(
-            agent, messages, ref, function_result,
-            budget=budget, tool_duration=tool_duration, is_error=is_error, blocked=blocked,
-            effect_disposition=effect_disposition, observed=r is not None, data_use=r.data_use if r else frozenset(),
-            error_preview=lambda res: _multimodal_text_summary(res)[:200],
-        )
-        if committed is None:
-            return False
-        _persisted, display_function_result, risk_metadata = committed
-
-        if agent._should_emit_quiet_tool_messages():
-            cute_msg = _get_cute_tool_message_impl(ref.name, ref.args, tool_duration, result=display_function_result)
-            agent._safe_print(f"  {cute_msg}")
-        elif _tool_progress_enabled(agent):
-            _print_tool_completed(agent, i + 1, tool_duration, _multimodal_text_summary(display_function_result))
-
-        _emit_tool_complete_and_risk(agent, ref, display_function_result, risk_metadata, blocked)
-    return True
-
-
 def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effective_task_id: str, api_call_count: int = 0, *, finalize: bool = True) -> None:
-    """Execute tool calls concurrently; results are appended in original call order.
+    """Execute tool calls concurrently; each result is durable as soon as it finishes and the
+    transcript lists them in original call order (``agent.tool_batch_publication``).
     ``finalize=False`` skips end-of-batch budget enforcement and /steer injection (the
     segmented dispatcher owns turn-end work)."""
     tool_calls = assistant_message.tool_calls
@@ -1635,6 +1617,8 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
     batch = _ConcurrentBatch(agent, messages, effective_task_id, parsed_calls, timeout_s)
     agent._current_tool = tool_names_str
     agent._touch_activity(f"executing {num_tools} tools concurrently: {tool_names_str}")
+    landing = ConcurrentBatchLanding(agent, messages, effective_task_id, batch, _tool_budget)
+    batch.on_progress = landing.on_progress
 
     spinner = _start_quiet_tool_spinner(agent, "", {}, label=f"⚡ running {num_tools} tools concurrently")
     try:
@@ -1644,7 +1628,7 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
             finished = [r for r in batch.results if r is not None]
             spinner.stop(f"⚡ {len(finished)}/{num_tools} tools completed in {sum(r.duration for r in finished):.1f}s total")
 
-    if not _append_batch_results(agent, messages, effective_task_id, batch, _tool_budget):
+    if not landing.finish():
         return
     if finalize:
         _finalize_tool_batch(agent, messages, effective_task_id, len(parsed_calls), _tool_budget)

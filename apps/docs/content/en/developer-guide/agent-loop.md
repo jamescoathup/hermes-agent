@@ -135,6 +135,10 @@ When the model returns tool calls:
 - **Multiple tool calls** → executed concurrently via `ThreadPoolExecutor`
   - Exception: tools marked as interactive (e.g., `clarify`) force sequential execution
   - Results are reinserted in the original tool call order regardless of completion order
+  - Each result is written to the session DB as soon as it finishes, so a crash mid-batch keeps
+    every finished result; stored rows are in finish order and replay puts them back in call order
+    (`session_rules/tool_result_order.py`). Completion events carry the call's `tool_call_id` and
+    arrive in completion order
 
 ### Execution Flow
 
