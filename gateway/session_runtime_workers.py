@@ -342,7 +342,7 @@ def owner_threads(authority):
             if thread.is_alive() or thread.ident is None]
 
 
-def stop_authority_work(authority):
+def stop_authority_work(authority, *, hand_off=False):
     authority._stopping = True
     for live in list(getattr(authority, 'sessions', {}).values()):
         lock = getattr(getattr(live, 'event_stream', None), 'lock', None)
@@ -356,7 +356,7 @@ def stop_authority_work(authority):
             live.pending_retry_pending = False
             live.pending_retry_local_info = False
     from gateway.run_runtime import stop_authority_turns
-    stop_authority_turns(authority, in_process=True)
+    stop_authority_turns(authority, in_process=True, hand_off=hand_off)
     for _, holder in [*physical_workers(authority), *side_agents(authority)]:
         if holder and holder[0] is not None:
             interrupt_for_stop(authority, holder[0], 'Profile runtime is stopping')
@@ -364,11 +364,11 @@ def stop_authority_work(authority):
         cancel.set()
 
 
-async def join_authority_work(authority, timeout):
+async def join_authority_work(authority, timeout, *, hand_off=False):
     deadline = asyncio.get_running_loop().time() + timeout
     try:
         while True:
-            stop_authority_work(authority)
+            stop_authority_work(authority, hand_off=hand_off)
             retry_tasks = [task for task in list(getattr(authority, '_pending_retry_tasks', ()))
                            if not task.done()]
             if (not list(physical_workers(authority)) and not list(executing_sessions(authority))

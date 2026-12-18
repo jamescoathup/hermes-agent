@@ -295,7 +295,8 @@ def test_gateway_stop_hands_off_without_waiting_for_a_blocked_control_write(tmp_
         worker.control({'type': 'queued_behind_it'})
         live = SimpleNamespace(event_stream=SimpleNamespace(execution={'execution_generation': 3}))
         authority = SimpleNamespace(_managed_workers={'s': worker}, sessions={'s': live}, _managed_spawning={})
-        stopping = threading.Thread(target=stop_authority_turns, args=(authority,), daemon=True)
+        stopping = threading.Thread(target=stop_authority_turns, args=(authority,), kwargs={'hand_off': True},
+                                    daemon=True)
         stopping.start()
         stopping.join(5)
         assert not stopping.is_alive(), 'the stop waited on a blocked control write'
@@ -311,6 +312,34 @@ def test_gateway_stop_hands_off_without_waiting_for_a_blocked_control_write(tmp_
     finally:
         go.touch()
         worker.closed.set()
+        if child.poll() is None:
+            child.kill()
+        child.wait(timeout=10)
+        child.stdout.close()
+
+
+@pytest.mark.platforms('linux')
+def test_a_stop_without_a_successor_stops_a_detachable_worker(tmp_path):
+    """Profile unserve, delete or park retires the authority with no owner to follow it: a detachable
+    worker gets the ordinary Stop, not a hand-off that leaves it running tools until its grace ends."""
+    from gateway.run_runtime import stop_authority_turns
+    seen = tmp_path / 'controls'
+    child = subprocess.Popen([sys.executable, '-c', 'import sys; open(sys.argv[1], "wb").write(sys.stdin.buffer.readline())',
+                              str(seen)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    worker = managed.ManagedWorker(child)
+    try:
+        worker.detachable = True
+        worker.writer.start()
+        live = SimpleNamespace(event_stream=SimpleNamespace(execution={'execution_generation': 3}))
+        authority = SimpleNamespace(_managed_workers={'s': worker}, sessions={'s': live}, _managed_spawning={},
+                                    _managed_reattaching={'r': False})
+        assert stop_authority_turns(authority) == 1
+        assert child.wait(timeout=10) == 0
+        assert seen.read_bytes() == b'{"type":"stop"}\n'
+        assert not worker.handed_off and not hasattr(live, 'handed_off_generation')
+        assert authority._managed_reattaching == {'r': False}
+    finally:
+        worker.close()
         if child.poll() is None:
             child.kill()
         child.wait(timeout=10)
