@@ -546,7 +546,9 @@ The final answer still arrives only in `run.completed`; private reasoning never 
 `message.interim`. Gate: `display.interim_assistant_messages` (default `true`).
 
 Tool lifecycle events carry `tool.started` (`tool`, `preview` of the arguments) and
-`tool.completed` (`tool`, `duration` in seconds, `error`, and a `preview` of the result). The
+`tool.completed` (`tool`, `duration` in seconds, `error`, and a `preview` of the result). Both
+carry the call's `tool_call_id`: pair a completion with its start by that id, not by tool name,
+since parallel calls of one tool share the name. The
 `error` flag reflects the tool's own outcome — a non-zero terminal `exit_code`, a structured
 `{"error": ...}` result, a denied approval — whether the result arrives as a JSON string or an
 already-parsed object. The completion `preview` is the result text (structured results are
